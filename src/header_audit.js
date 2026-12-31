@@ -125,6 +125,11 @@ export function collectManifestAssets(manifest) {
         register(cssFile, null);
       }
     }
+    if (Array.isArray(entry.assets)) {
+      for (const assetFile of entry.assets) {
+        register(assetFile, null);
+      }
+    }
     for (const field of ['imports', 'dynamicImports']) {
       if (Array.isArray(entry[field])) {
         for (const depKey of entry[field]) {
@@ -223,8 +228,11 @@ export function auditHeaders(rawHeaders, options = {}) {
   }
 
   // 4. Permissions-Policy
-  if (!headers['permissions-policy'] || headers['permissions-policy'].trim().length < 4) {
+  const permPolicy = (headers['permissions-policy'] || '').trim();
+  if (!permPolicy || permPolicy.length < 4) {
     failures.push('Missing Permissions-Policy header');
+  } else if (/=\s*\*/.test(permPolicy)) {
+    failures.push('Weak Permissions-Policy permits wildcard (*) capability');
   }
 
   // 5. Cross-Origin-Opener-Policy
@@ -255,12 +263,26 @@ export function auditHeaders(rawHeaders, options = {}) {
     if (!frameAnc.includes("'none'") && !frameAnc.includes("'self'")) {
       failures.push("CSP frame-ancestors must restrict framing ('none' or 'self')");
     }
+    const isWildcardOrInsecure = (v) =>
+      v === '*' ||
+      v === 'https:' ||
+      v === 'https://*' ||
+      v.startsWith('https://*.') ||
+      v.startsWith('*.') ||
+      v === 'http:' ||
+      v.startsWith('http://') ||
+      v === 'ws:' ||
+      v.startsWith('ws://') ||
+      v === 'wss:' ||
+      v === 'wss://*' ||
+      v.startsWith('wss://*.');
+
     for (const dir of ['default-src', 'script-src', 'script-src-elem', 'script-src-attr']) {
       if ((dir === 'script-src-elem' || dir === 'script-src-attr') && !csp.has(dir)) {
         continue;
       }
       const vals = (csp.get(dir) || []).map((v) => v.toLowerCase());
-      if (vals.some((v) => v === '*' || v === 'https://*' || v.startsWith('*.') || v === 'http:' || v.startsWith('http://'))) {
+      if (vals.some(isWildcardOrInsecure)) {
         failures.push(`CSP ${dir} permits wildcard or insecure http: source`);
       }
       const badKeyword = vals.find((v) => v === "'unsafe-inline'" || v === "'unsafe-eval'" || v === "'unsafe-hashes'");
@@ -274,6 +296,9 @@ export function auditHeaders(rawHeaders, options = {}) {
       }
     }
     const styleVals = (csp.get('style-src') || []).map((v) => v.toLowerCase());
+    if (styleVals.some(isWildcardOrInsecure)) {
+      failures.push('CSP style-src permits wildcard or insecure http: source');
+    }
     if (!allowUnsafeInlineStyles && styleVals.includes("'unsafe-inline'")) {
       warnings.push("CSP style-src includes 'unsafe-inline' (prefer nonces or hashes)");
     }
@@ -335,6 +360,7 @@ export async function verifyAssetManifest(baseUrl, manifestPath = '/build/manife
     ...unsafePaths.map((bad) => `Unsafe manifest asset path rejected: ${bad}`),
     ...brokenImports,
   ];
+  const requireSri = options.requireSri === true;
   let checked = 0;
 
   for (const item of assets) {
@@ -345,10 +371,20 @@ export async function verifyAssetManifest(baseUrl, manifestPath = '/build/manife
       failures.push(`Asset ${item.file} returned HTTP ${res.status}`);
       continue;
     }
+    if (res.redirected && res.url) {
+      try {
+        if (new URL(res.url).origin !== new URL(cleanBase).origin) {
+          failures.push(`Asset ${item.file} redirected off-origin to ${res.url}`);
+          continue;
+        }
+      } catch {
+        // Ignore non-URL mock values
+      }
+    }
     const contentType = res.headers && typeof res.headers.get === 'function'
       ? (res.headers.get('content-type') || '').toLowerCase()
       : '';
-    if (/\.(?:js|mjs|css)$/i.test(item.file) && contentType.includes('text/html')) {
+    if (/\.(?:js|mjs|css|woff2?|ttf|wasm|svg|json)$/i.test(item.file) && contentType.includes('text/html')) {
       failures.push(`Asset ${item.file} returned text/html (possible SPA fallback)`);
       continue;
     }
@@ -360,6 +396,8 @@ export async function verifyAssetManifest(baseUrl, manifestPath = '/build/manife
     if (item.integrity) {
       const sriErr = verifySriDigest(buf, item.integrity, item.file);
       if (sriErr) failures.push(sriErr);
+    } else if (requireSri && /\.(?:js|mjs|css)$/i.test(item.file)) {
+      failures.push(`Asset ${item.file} is missing required SRI integrity digest`);
     }
   }
 
@@ -369,7 +407,7 @@ export async function verifyAssetManifest(baseUrl, manifestPath = '/build/manife
 /**
  * Pre-flight verify a staged local release directory's manifest & SRI hashes before symlink cutover.
  */
-export function verifyLocalManifest(releaseDir, manifestRelPath = 'build/manifest.json') {
+export function verifyLocalManifest(releaseDir, manifestRelPath = 'build/manifest.json', options = {}) {
   if (!isSafeManifestAssetPath(manifestRelPath)) {
     return { ok: false, checked: 0, failures: [`Unsafe manifest path rejected: ${manifestRelPath}`] };
   }
@@ -405,6 +443,7 @@ export function verifyLocalManifest(releaseDir, manifestRelPath = 'build/manifes
     ...unsafePaths.map((bad) => `Unsafe manifest asset path rejected: ${bad}`),
     ...brokenImports,
   ];
+  const requireSri = options.requireSri === true;
   let checked = 0;
 
   for (const item of assets) {
@@ -434,6 +473,8 @@ export function verifyLocalManifest(releaseDir, manifestRelPath = 'build/manifes
       const buf = readFileSync(realAsset);
       const sriErr = verifySriDigest(buf, item.integrity, item.file);
       if (sriErr) failures.push(sriErr);
+    } else if (requireSri && /\.(?:js|mjs|css)$/i.test(item.file)) {
+      failures.push(`Asset ${item.file} is missing required SRI integrity digest`);
     }
   }
 
@@ -466,10 +507,11 @@ async function runCli(argv) {
   const timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 10000;
   const noHsts = argv.includes('--no-hsts');
   const checkHtmlNoStore = argv.includes('--check-no-store');
+  const requireSri = argv.includes('--require-sri');
 
   if (localDirArg) {
     const manifestRel = manifestArg || 'build/manifest.json';
-    const result = verifyLocalManifest(localDirArg, manifestRel);
+    const result = verifyLocalManifest(localDirArg, manifestRel, { requireSri });
     console.log(JSON.stringify({
       mode: 'local-preflight',
       release_dir: localDirArg,
@@ -482,7 +524,7 @@ async function runCli(argv) {
   }
 
   if (!urlArg || !/^https?:\/\//i.test(urlArg)) {
-    console.error('Usage: release-header-audit --url=http://127.0.0.1:8080 [--manifest=/build/manifest.json] [--no-hsts] [--check-no-store] [--timeout-ms=10000] | --local-dir=/var/www/app/releases/v2 [--manifest=build/manifest.json]');
+    console.error('Usage: release-header-audit --url=http://127.0.0.1:8080 [--manifest=/build/manifest.json] [--no-hsts] [--check-no-store] [--require-sri] [--timeout-ms=10000] | --local-dir=/var/www/app/releases/v2 [--manifest=build/manifest.json] [--require-sri]');
     process.exit(2);
   }
 
@@ -495,7 +537,7 @@ async function runCli(argv) {
 
   if (manifestArg) {
     const parsed = new URL(urlArg);
-    manifestResult = await verifyAssetManifest(parsed.origin, manifestArg, fetch, { timeoutMs });
+    manifestResult = await verifyAssetManifest(parsed.origin, manifestArg, fetch, { timeoutMs, requireSri });
   }
 
   const ok = res.ok && headerResult.ok && manifestResult.ok;

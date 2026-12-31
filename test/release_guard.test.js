@@ -575,3 +575,141 @@ test('CSP Level 3 first-directive-wins, case-insensitive/http:// bypasses, SPA H
     rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+test('auditHeaders rejects bare https:/https://*./style-src/Permissions-Policy wildcards and requireSri enforces manifest digests', async () => {
+  const bypassed = auditHeaders({
+    ...STRICT_SECURITY_HEADERS,
+    'Permissions-Policy': 'camera=*, geolocation=()',
+    'Content-Security-Policy':
+      "default-src 'self'; script-src 'self' https: https://*.cdn.example; style-src 'self' http://styles.example; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+  });
+  assert.equal(bypassed.ok, false);
+  assert.ok(bypassed.failures.some((f) => f.includes('Permissions-Policy')));
+  assert.ok(bypassed.failures.some((f) => f.includes('CSP script-src permits wildcard')));
+  assert.ok(bypassed.failures.some((f) => f.includes('CSP style-src permits wildcard')));
+
+  const workspace = mkdtempSync(join(tmpdir(), 'arg-require-sri-'));
+  try {
+    const relDir = writeRelease(workspace, 'rel-nosri', 'v1');
+    mkdirSync(join(relDir, 'build/fonts'), { recursive: true });
+    writeFileSync(join(relDir, 'build/fonts/ui.woff2'), 'wOF2FONT');
+    writeFileSync(
+      join(relDir, 'build/manifest.json'),
+      JSON.stringify({
+        'src/app.js': {
+          file: 'build/app-v1.js',
+          assets: ['build/fonts/ui.woff2'],
+        },
+        'src/app.css': {
+          file: 'build/app-v1.css',
+        },
+      }),
+    );
+
+    // Without requireSri, assets[] and files are checked for existence/non-empty
+    const relaxed = verifyLocalManifest(relDir, 'build/manifest.json');
+    assert.equal(relaxed.ok, true);
+    assert.equal(relaxed.checked, 3);
+
+    // With requireSri, missing integrity on JS/CSS fails closed
+    const strict = verifyLocalManifest(relDir, 'build/manifest.json', { requireSri: true });
+    assert.equal(strict.ok, false);
+    assert.ok(strict.failures.some((f) => f.includes('app-v1.js is missing required SRI')));
+    assert.ok(strict.failures.some((f) => f.includes('app-v1.css is missing required SRI')));
+
+    // atomic_release.sh with AUDIT_REQUIRE_SRI=1 blocks deploy preflight
+    await assert.rejects(() =>
+      execFileAsync('bash', [RELEASE_SCRIPT, workspace, 'rel-nosri', '', AUDIT_SCRIPT], {
+        env: { ...process.env, AUDIT_REQUIRE_SRI: '1' },
+      }),
+    );
+
+    // verifyAssetManifest rejects off-origin redirects and text/html font SPA fallbacks
+    const remoteRes = await verifyAssetManifest(
+      'https://app.example',
+      '/build/manifest.json',
+      async (url) => {
+        if (url.endsWith('manifest.json')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                'src/app.js': { file: 'build/app.js' },
+                'src/font.woff2': { file: 'build/fonts/ui.woff2' },
+              }),
+          };
+        }
+        if (url.endsWith('.js')) {
+          return {
+            ok: true,
+            status: 200,
+            redirected: true,
+            url: 'https://evil.example/hijack.js',
+            headers: new Headers({ 'content-type': 'application/javascript' }),
+            arrayBuffer: async () => Buffer.from('evil()'),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+          arrayBuffer: async () => Buffer.from('<html></html>'),
+        };
+      },
+      { requireSri: true },
+    );
+    assert.equal(remoteRes.ok, false);
+    assert.ok(remoteRes.failures.some((f) => f.includes('redirected off-origin')));
+    assert.ok(remoteRes.failures.some((f) => f.includes('possible SPA fallback')));
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('release_proxy blocks dotfiles/dotdirs while allowing .well-known, sets font/wasm MIME, and atomic_release rejects traversal release names', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'arg-dotfiles-'));
+  try {
+    const relDir = writeRelease(workspace, 'rel-001', 'v1');
+    writeFileSync(join(relDir, '.env'), 'DB_PASSWORD=secret\n');
+    mkdirSync(join(relDir, '.git'), { recursive: true });
+    writeFileSync(join(relDir, '.git/HEAD'), 'ref: refs/heads/main\n');
+    mkdirSync(join(relDir, '.well-known'), { recursive: true });
+    writeFileSync(join(relDir, '.well-known/security.txt'), 'Contact: mailto:sec@example.com\n');
+    mkdirSync(join(relDir, 'build/assets'), { recursive: true });
+    writeFileSync(join(relDir, 'build/assets/app.woff2'), 'wOF2');
+
+    execFileSync('bash', [RELEASE_SCRIPT, workspace, 'rel-001'], { stdio: 'pipe' });
+
+    await assert.rejects(() => execFileAsync('bash', [RELEASE_SCRIPT, workspace, '../rel-001']));
+    await assert.rejects(() => execFileAsync('bash', [RELEASE_SCRIPT, workspace, 'sub/rel-001']));
+
+    const { server, metrics } = createReleaseServer({ currentPath: join(workspace, 'current') });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      assert.equal((await fetch(`${baseUrl}/.env`)).status, 403);
+      assert.equal((await fetch(`${baseUrl}/.git/HEAD`)).status, 403);
+      assert.equal(metrics.forbiddenTotal, 2);
+
+      const secTxt = await fetch(`${baseUrl}/.well-known/security.txt`);
+      assert.equal(secTxt.status, 200);
+      assert.match(await secTxt.text(), /Contact: mailto:sec@example\.com/);
+
+      const woffRes = await fetch(`${baseUrl}/build/assets/app.woff2`);
+      assert.equal(woffRes.status, 200);
+      assert.equal(woffRes.headers.get('content-type'), 'font/woff2');
+      assert.equal(woffRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+
+      const badPctRes = await fetch(`${baseUrl}/%ZZ`);
+      assert.equal(badPctRes.status, 400);
+      assert.equal(badPctRes.headers.get('connection'), 'close');
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});

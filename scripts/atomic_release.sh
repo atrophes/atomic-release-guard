@@ -17,6 +17,7 @@ MANIFEST_URL_PATH="/${MANIFEST_REL#/}"
 VERIFY_RETRIES="${VERIFY_RETRIES:-3}"
 VERIFY_DELAY_SEC="${VERIFY_DELAY_SEC:-0.15}"
 SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-0}"
+AUDIT_REQUIRE_SRI="${AUDIT_REQUIRE_SRI:-0}"
 LOCK_WAIT_ITERS="${LOCK_WAIT_ITERS:-100}"
 
 RELEASES_DIR="${DEPLOY_ROOT}/releases"
@@ -98,6 +99,9 @@ verify_live_gate() {
       if [[ "${AUDIT_NO_HSTS:-0}" == "1" ]]; then
         audit_args+=(--no-hsts)
       fi
+      if [[ "${AUDIT_REQUIRE_SRI}" == "1" ]]; then
+        audit_args+=(--require-sri)
+      fi
       if node "${AUDIT_SCRIPT}" "${audit_args[@]}" >/dev/null 2>&1; then
         return 0
       fi
@@ -146,6 +150,11 @@ if [[ "${RELEASE_NAME}" == "--rollback" ]]; then
   exit 0
 fi
 
+if [[ -z "${RELEASE_NAME}" || "${RELEASE_NAME}" == "." || "${RELEASE_NAME}" == ".." || "${RELEASE_NAME}" == */* || "${RELEASE_NAME}" =~ [[:space:]] ]]; then
+  echo "ERROR: invalid release name: ${RELEASE_NAME}" >&2
+  exit 2
+fi
+
 if [[ ! -d "${TARGET_DIR}" ]]; then
   echo "ERROR: target release directory does not exist: ${TARGET_DIR}" >&2
   exit 2
@@ -158,7 +167,11 @@ fi
 
 # Pre-flight local manifest + SRI check BEFORE flipping `current`
 if [[ "${SKIP_PREFLIGHT}" != "1" && -n "${AUDIT_SCRIPT}" && -f "${TARGET_DIR}/${MANIFEST_REL}" ]]; then
-  if ! node "${AUDIT_SCRIPT}" --local-dir="${TARGET_DIR}" --manifest="${MANIFEST_REL}" >/dev/null 2>&1; then
+  preflight_args=(--local-dir="${TARGET_DIR}" --manifest="${MANIFEST_REL}")
+  if [[ "${AUDIT_REQUIRE_SRI}" == "1" ]]; then
+    preflight_args+=(--require-sri)
+  fi
+  if ! node "${AUDIT_SCRIPT}" "${preflight_args[@]}" >/dev/null 2>&1; then
     echo "ERROR: pre-flight local manifest/SRI gate failed for ${TARGET_DIR}" >&2
     exit 2
   fi

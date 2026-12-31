@@ -16,6 +16,10 @@ const MIME_TYPES = {
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm',
   '.txt': 'text/plain; charset=utf-8',
 };
 
@@ -62,6 +66,10 @@ export function resolveReleaseAsset(currentSymlinkPath, reqPath) {
   const realRoot = realpathSync(currentSymlinkPath);
   const releaseId = basename(realRoot);
   const cleanRel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+  const segments = cleanRel.split('/');
+  if (segments.some((seg, idx) => seg.startsWith('.') && !(idx === 0 && seg === '.well-known'))) {
+    return null;
+  }
   const candidate = resolve(realRoot, cleanRel);
   if (!isInsideRoot(realRoot, candidate)) {
     return null;
@@ -179,7 +187,12 @@ export function createReleaseServer(options) {
 
     if (resolved.invalid) {
       metrics.badRequestTotal += 1;
-      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', ...extraHeaders });
+      res.writeHead(400, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        Connection: 'close',
+        ...extraHeaders,
+      });
       res.end(method === 'HEAD' ? undefined : 'Bad Request');
       return;
     }
