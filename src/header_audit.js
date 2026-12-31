@@ -1,0 +1,406 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency HTTP security header & build-manifest verifier for CI/CD release gates.
+ */
+
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const RECOMMENDED_REFERRER = new Set([
+  'no-referrer',
+  'same-origin',
+  'strict-origin',
+  'strict-origin-when-cross-origin',
+]);
+
+const ALLOWED_SRI_ALGOS = new Set(['sha256', 'sha384', 'sha512']);
+
+/**
+ * Normalize Fetch Headers, plain objects, or raw Node IncomingHttpHeaders into lowercase keys.
+ */
+export function normalizeHeaders(raw) {
+  const out = {};
+  if (!raw) return out;
+  if (typeof raw.entries === 'function') {
+    for (const [k, v] of raw.entries()) {
+      out[k.toLowerCase()] = String(v);
+    }
+    return out;
+  }
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === undefined) continue;
+    out[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
+  }
+  return out;
+}
+
+/**
+ * Parse a Content-Security-Policy string into a map of directive -> token array.
+ */
+export function parseCsp(cspValue) {
+  const directives = new Map();
+  if (!cspValue) return directives;
+  for (const part of cspValue.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const tokens = trimmed.split(/\s+/);
+    const name = tokens[0].toLowerCase();
+    directives.set(name, tokens.slice(1));
+  }
+  return directives;
+}
+
+/**
+ * Validate a relative asset path from a Vite/Laravel build manifest against traversal or external URLs.
+ */
+export function isSafeManifestAssetPath(assetPath) {
+  if (typeof assetPath !== 'string') return false;
+  const trimmed = assetPath.trim();
+  if (!trimmed || trimmed.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    return false;
+  }
+  const normalized = trimmed.replace(/^\/+/, '');
+  if (!normalized) return false;
+  const segments = normalized.split('/');
+  return !segments.some((seg) => seg === '..' || seg === '.' || seg.includes('\\') || seg.includes('\0'));
+}
+
+/**
+ * Collect unique declared asset checks (`file` + `css[]`) from a Vite/Laravel manifest object.
+ */
+export function collectManifestAssets(manifest) {
+  const checks = new Map();
+  const unsafePaths = [];
+
+  const register = (rawPath, integrity = null) => {
+    if (!rawPath) return;
+    if (!isSafeManifestAssetPath(rawPath)) {
+      unsafePaths.push(String(rawPath));
+      return;
+    }
+    const clean = String(rawPath).trim().replace(/^\/+/, '');
+    const existing = checks.get(clean);
+    if (!existing || (!existing.integrity && integrity)) {
+      checks.set(clean, { file: clean, integrity: integrity ? String(integrity) : null });
+    }
+  };
+
+  for (const entry of Object.values(manifest || {})) {
+    if (typeof entry === 'string') {
+      register(entry, null);
+      continue;
+    }
+    if (!entry || typeof entry !== 'object') continue;
+    register(entry.file, entry.integrity || null);
+    if (Array.isArray(entry.css)) {
+      for (const cssFile of entry.css) {
+        register(cssFile, null);
+      }
+    }
+  }
+
+  return { assets: Array.from(checks.values()), unsafePaths };
+}
+
+/**
+ * Verify a buffer against an expected SRI digest string (`sha256-...`, `sha384-...`, `sha512-...`).
+ */
+export function verifySriDigest(buf, expected, assetLabel) {
+  const raw = String(expected || '').trim();
+  const sepIdx = raw.indexOf('-');
+  if (sepIdx <= 0) {
+    return `Asset ${assetLabel} has malformed SRI integrity value`;
+  }
+  const algo = raw.slice(0, sepIdx).toLowerCase();
+  const expectedB64 = raw.slice(sepIdx + 1);
+  if (!ALLOWED_SRI_ALGOS.has(algo) || !expectedB64) {
+    return `Asset ${assetLabel} uses unsupported SRI algorithm (${algo || 'empty'})`;
+  }
+  const digest = createHash(algo).update(buf).digest('base64');
+  if (digest !== expectedB64) {
+    return `Asset ${assetLabel} failed SRI check (${algo})`;
+  }
+  return null;
+}
+
+/**
+ * Audit HTTP response headers against strict production security requirements.
+ * Returns { ok, failures, warnings, score }.
+ */
+export function auditHeaders(rawHeaders, options = {}) {
+  const headers = normalizeHeaders(rawHeaders);
+  const requireHsts = options.requireHsts !== false;
+  const minHstsSeconds = options.minHstsSeconds ?? 31536000;
+  const allowUnsafeInlineStyles = options.allowUnsafeInlineStyles === true;
+  const requireNoStoreHtml = options.requireNoStoreHtml === true;
+
+  const failures = [];
+  const warnings = [];
+
+  // 1. Strict-Transport-Security
+  const hsts = headers['strict-transport-security'] || '';
+  if (requireHsts) {
+    const match = hsts.match(/max-age=(\d+)/i);
+    if (!match) {
+      failures.push('Missing Strict-Transport-Security max-age directive');
+    } else if (Number(match[1]) < minHstsSeconds) {
+      failures.push(`Strict-Transport-Security max-age=${match[1]} is below ${minHstsSeconds}`);
+    } else if (!/includesubdomains/i.test(hsts)) {
+      warnings.push('Strict-Transport-Security omits includeSubDomains');
+    }
+  }
+
+  // 2. X-Content-Type-Options
+  if ((headers['x-content-type-options'] || '').toLowerCase() !== 'nosniff') {
+    failures.push('Missing or invalid X-Content-Type-Options (expected nosniff)');
+  }
+
+  // 3. Referrer-Policy
+  const refPolicy = (headers['referrer-policy'] || '').toLowerCase().trim();
+  if (!refPolicy || !RECOMMENDED_REFERRER.has(refPolicy)) {
+    failures.push(`Weak or missing Referrer-Policy: "${refPolicy || 'none'}"`);
+  }
+
+  // 4. Permissions-Policy
+  if (!headers['permissions-policy'] || headers['permissions-policy'].trim().length < 4) {
+    failures.push('Missing Permissions-Policy header');
+  }
+
+  // 5. Cross-Origin-Opener-Policy
+  const coop = (headers['cross-origin-opener-policy'] || '').toLowerCase().trim();
+  if (coop !== 'same-origin' && coop !== 'same-origin-allow-popups') {
+    failures.push(`Missing or weak Cross-Origin-Opener-Policy: "${coop || 'none'}"`);
+  }
+
+  // 6. Content-Security-Policy
+  const cspRaw = headers['content-security-policy'] || '';
+  if (!cspRaw) {
+    failures.push('Missing Content-Security-Policy header');
+  } else {
+    const csp = parseCsp(cspRaw);
+    for (const required of ['default-src', 'script-src', 'object-src', 'base-uri', 'frame-ancestors']) {
+      if (!csp.has(required)) {
+        failures.push(`CSP missing required directive: ${required}`);
+      }
+    }
+    const objSrc = csp.get('object-src') || [];
+    if (!objSrc.includes("'none'")) {
+      failures.push("CSP object-src must be 'none'");
+    }
+    const frameAnc = csp.get('frame-ancestors') || [];
+    if (!frameAnc.includes("'none'") && !frameAnc.includes("'self'")) {
+      failures.push("CSP frame-ancestors must restrict framing ('none' or 'self')");
+    }
+    for (const dir of ['default-src', 'script-src']) {
+      const vals = csp.get(dir) || [];
+      if (vals.includes('*') || vals.includes('http:')) {
+        failures.push(`CSP ${dir} permits wildcard or insecure http: source`);
+      }
+      if (vals.includes("'unsafe-inline'") || vals.includes("'unsafe-eval'")) {
+        failures.push(`CSP ${dir} allows ${vals.includes("'unsafe-inline'") ? "'unsafe-inline'" : "'unsafe-eval'"}`);
+      }
+      if (vals.includes('data:') || vals.includes('blob:')) {
+        failures.push(`CSP ${dir} allows dangerous ${vals.includes('data:') ? 'data:' : 'blob:'} source`);
+      }
+    }
+    const styleVals = csp.get('style-src') || [];
+    if (!allowUnsafeInlineStyles && styleVals.includes("'unsafe-inline'")) {
+      warnings.push("CSP style-src includes 'unsafe-inline' (prefer nonces or hashes)");
+    }
+  }
+
+  // 7. Legacy X-Frame-Options defense-in-depth
+  const xfo = (headers['x-frame-options'] || '').toUpperCase().trim();
+  if (xfo !== 'DENY' && xfo !== 'SAMEORIGIN') {
+    warnings.push('Missing X-Frame-Options (DENY or SAMEORIGIN recommended for older clients)');
+  }
+
+  // 8. Optional HTML cache-control verification to prevent stale manifest pointers
+  if (requireNoStoreHtml) {
+    const cc = (headers['cache-control'] || '').toLowerCase();
+    if (!cc.includes('no-store')) {
+      failures.push(`HTML entrypoint Cache-Control must include no-store (got "${cc || 'none'}")`);
+    }
+  }
+
+  const maxChecks = 10;
+  const score = Math.max(0, Math.round(((maxChecks - failures.length) / maxChecks) * 100));
+  return { ok: failures.length === 0, failures, warnings, score };
+}
+
+/**
+ * Verify every asset (`file` + `css[]`) referenced in a remote Vite/Laravel build manifest
+ * is reachable over HTTP, non-empty, path-safe, and passes SRI digest checks if declared.
+ */
+export async function verifyAssetManifest(baseUrl, manifestPath = '/build/manifest.json', fetchFn = fetch) {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const cleanManifest = manifestPath.startsWith('/') ? manifestPath : `/${manifestPath}`;
+  const manifestRes = await fetchFn(`${cleanBase}${cleanManifest}`, { headers: { Accept: 'application/json' } });
+  if (!manifestRes.ok) {
+    return { ok: false, checked: 0, failures: [`Manifest fetch ${cleanManifest} returned HTTP ${manifestRes.status}`] };
+  }
+  const manifest = await manifestRes.json();
+  const { assets, unsafePaths } = collectManifestAssets(manifest);
+  const failures = unsafePaths.map((bad) => `Unsafe manifest asset path rejected: ${bad}`);
+  let checked = 0;
+
+  for (const item of assets) {
+    const assetUrl = `${cleanBase}/${item.file}`;
+    const res = await fetchFn(assetUrl);
+    checked += 1;
+    if (!res.ok) {
+      failures.push(`Asset ${item.file} returned HTTP ${res.status}`);
+      continue;
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length === 0) {
+      failures.push(`Asset ${item.file} returned 0 bytes`);
+      continue;
+    }
+    if (item.integrity) {
+      const sriErr = verifySriDigest(buf, item.integrity, item.file);
+      if (sriErr) failures.push(sriErr);
+    }
+  }
+
+  return { ok: failures.length === 0, checked, failures };
+}
+
+/**
+ * Pre-flight verify a staged local release directory's manifest & SRI hashes before symlink cutover.
+ */
+export function verifyLocalManifest(releaseDir, manifestRelPath = 'build/manifest.json') {
+  if (!isSafeManifestAssetPath(manifestRelPath)) {
+    return { ok: false, checked: 0, failures: [`Unsafe manifest path rejected: ${manifestRelPath}`] };
+  }
+  let realRoot;
+  try {
+    realRoot = realpathSync(releaseDir);
+  } catch {
+    return { ok: false, checked: 0, failures: [`Release directory does not exist: ${releaseDir}`] };
+  }
+
+  const cleanManifest = manifestRelPath.replace(/^\/+/, '');
+  const manifestPath = resolve(realRoot, cleanManifest);
+  if (!manifestPath.startsWith(realRoot + sep)) {
+    return { ok: false, checked: 0, failures: [`Manifest escapes release root: ${manifestRelPath}`] };
+  }
+
+  let manifest;
+  try {
+    const realManifest = realpathSync(manifestPath);
+    if (!realManifest.startsWith(realRoot + sep)) {
+      return { ok: false, checked: 0, failures: [`Manifest symlink escapes release root: ${manifestRelPath}`] };
+    }
+    manifest = JSON.parse(readFileSync(realManifest, 'utf8'));
+  } catch (err) {
+    return { ok: false, checked: 0, failures: [`Unable to load local manifest ${cleanManifest}: ${err.message}`] };
+  }
+
+  const { assets, unsafePaths } = collectManifestAssets(manifest);
+  const failures = unsafePaths.map((bad) => `Unsafe manifest asset path rejected: ${bad}`);
+  let checked = 0;
+
+  for (const item of assets) {
+    checked += 1;
+    const candidate = resolve(realRoot, item.file);
+    if (!candidate.startsWith(realRoot + sep)) {
+      failures.push(`Asset ${item.file} escapes release root`);
+      continue;
+    }
+    let realAsset;
+    try {
+      realAsset = realpathSync(candidate);
+    } catch {
+      failures.push(`Missing local asset ${item.file}`);
+      continue;
+    }
+    if (!realAsset.startsWith(realRoot + sep)) {
+      failures.push(`Asset symlink ${item.file} escapes release root`);
+      continue;
+    }
+    const st = statSync(realAsset);
+    if (!st.isFile() || st.size === 0) {
+      failures.push(`Asset ${item.file} is empty or not a regular file`);
+      continue;
+    }
+    if (item.integrity) {
+      const buf = readFileSync(realAsset);
+      const sriErr = verifySriDigest(buf, item.integrity, item.file);
+      if (sriErr) failures.push(sriErr);
+    }
+  }
+
+  return { ok: failures.length === 0, checked, failures };
+}
+
+/**
+ * Compute SHA-384 Subresource Integrity string for a local file buffer or path.
+ */
+export function computeSriHash(input) {
+  const buf = Buffer.isBuffer(input) ? input : readFileSync(input);
+  return `sha384-${createHash('sha384').update(buf).digest('base64')}`;
+}
+
+async function runCli(argv) {
+  const localDirArg = argv.find((a) => a.startsWith('--local-dir='))?.slice(12);
+  const urlArg = argv.find((a) => a.startsWith('--url='))?.slice(6) || (argv[0] && !argv[0].startsWith('--') ? argv[0] : null);
+  const manifestArg = argv.find((a) => a.startsWith('--manifest='))?.slice(11);
+  const noHsts = argv.includes('--no-hsts');
+  const checkHtmlNoStore = argv.includes('--check-no-store');
+
+  if (localDirArg) {
+    const manifestRel = manifestArg || 'build/manifest.json';
+    const result = verifyLocalManifest(localDirArg, manifestRel);
+    console.log(JSON.stringify({
+      mode: 'local-preflight',
+      release_dir: localDirArg,
+      manifest: manifestRel,
+      ok: result.ok,
+      manifest_checked: result.checked,
+      manifest_failures: result.failures,
+    }, null, 2));
+    process.exit(result.ok ? 0 : 1);
+  }
+
+  if (!urlArg || !/^https?:\/\//i.test(urlArg)) {
+    console.error('Usage: release-header-audit --url=http://127.0.0.1:8080 [--manifest=/build/manifest.json] [--no-hsts] [--check-no-store] | --local-dir=/var/www/app/releases/v2 [--manifest=build/manifest.json]');
+    process.exit(2);
+  }
+
+  const res = await fetch(urlArg);
+  const headerResult = auditHeaders(res.headers, {
+    requireHsts: !noHsts,
+    requireNoStoreHtml: checkHtmlNoStore,
+  });
+  let manifestResult = { ok: true, checked: 0, failures: [] };
+
+  if (manifestArg) {
+    const parsed = new URL(urlArg);
+    manifestResult = await verifyAssetManifest(parsed.origin, manifestArg);
+  }
+
+  const ok = res.ok && headerResult.ok && manifestResult.ok;
+  console.log(JSON.stringify({
+    mode: 'http-gate',
+    url: urlArg,
+    status: res.status,
+    ok,
+    score: headerResult.score,
+    header_failures: headerResult.failures,
+    header_warnings: headerResult.warnings,
+    manifest_checked: manifestResult.checked,
+    manifest_failures: manifestResult.failures,
+  }, null, 2));
+
+  process.exit(ok ? 0 : 1);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runCli(process.argv.slice(2)).catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

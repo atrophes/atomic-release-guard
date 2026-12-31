@@ -1,0 +1,21 @@
+{
+  "name": "atomic-release-guard",
+  "version": "1.0.0",
+  "description": "Zero-dependency atomic symlink release manager, CSP/security-header gate, and $realpath_root cutover proxy for PHP/Laravel and static/SSR web apps.",
+  "license": "MIT",
+  "type": "module",
+  "main": "src/header_audit.js",
+  "bin": {
+    "release-header-audit": "src/header_audit.js",
+    "release-proxy": "src/release_proxy.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/release_proxy.js",
+    "audit": "node src/header_audit.js",
+    "test": "node --test test/release_guard.test.js",
+    "bench": "node bench.js"
+  }
+}

@@ -1,0 +1,77 @@
+name: Atomic Release & Header Gate
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run release-guard verification suite
+        run: npm test
+
+      - name: Package immutable release tarball
+        run: |
+          mkdir -p dist-release/public/build
+          cp -R src scripts deploy dist-release/
+          tar -czf release-${{ github.sha }}.tar.gz -C dist-release .
+
+      - name: Upload immutable release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.sha }}
+          path: release-${{ github.sha }}.tar.gz
+          retention-days: 7
+
+  atomic-cutover:
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Download release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-${{ github.sha }}
+
+      - name: Stage, pre-flight verify, and atomically activate release over SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_ROOT: /var/www/app
+          HEALTH_URL: https://app.example.com/healthz
+        run: |
+          install -m 600 <(printf '%s\n' "$DEPLOY_KEY") /tmp/deploy_key
+          RELEASE_ID="$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_SHA::7}"
+          scp -i /tmp/deploy_key -o StrictHostKeyChecking=accept-new \
+            release-${{ github.sha }}.tar.gz "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/${RELEASE_ID}.tar.gz"
+          ssh -i /tmp/deploy_key -o StrictHostKeyChecking=accept-new "${DEPLOY_USER}@${DEPLOY_HOST}" bash -s <<EOF
+            set -euo pipefail
+            mkdir -p "${DEPLOY_ROOT}/releases/${RELEASE_ID}"
+            tar -xzf "/tmp/${RELEASE_ID}.tar.gz" -C "${DEPLOY_ROOT}/releases/${RELEASE_ID}"
+            rm -f "/tmp/${RELEASE_ID}.tar.gz"
+            bash "${DEPLOY_ROOT}/releases/${RELEASE_ID}/scripts/atomic_release.sh" \
+              "${DEPLOY_ROOT}" "${RELEASE_ID}" "${HEALTH_URL}" \
+              "${DEPLOY_ROOT}/releases/${RELEASE_ID}/src/header_audit.js"
+            sudo systemctl reload php8.3-fpm
+          EOF
+          rm -f /tmp/deploy_key
