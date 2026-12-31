@@ -6,7 +6,7 @@
 
 import { createServer } from 'node:http';
 import { realpathSync, readFileSync, statSync } from 'node:fs';
-import { basename, extname, join, resolve, sep } from 'node:path';
+import { basename, extname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const MIME_TYPES = {
@@ -47,6 +47,10 @@ function isInsideRoot(realRoot, targetPath) {
   return targetPath === realRoot || targetPath.startsWith(realRoot + sep);
 }
 
+function hasHiddenSegment(relativePath, separator) {
+  return relativePath.split(separator).some((seg, idx) => seg.startsWith('.') && !(idx === 0 && seg === '.well-known'));
+}
+
 /**
  * Resolve a request path safely inside the pinned physical release directory (`$realpath_root`),
  * decoding percent-escapes, rejecting null bytes, backslashes, and lexical or symlink escapes.
@@ -66,8 +70,7 @@ export function resolveReleaseAsset(currentSymlinkPath, reqPath) {
   const realRoot = realpathSync(currentSymlinkPath);
   const releaseId = basename(realRoot);
   const cleanRel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
-  const segments = cleanRel.split('/');
-  if (segments.some((seg, idx) => seg.startsWith('.') && !(idx === 0 && seg === '.well-known'))) {
+  if (hasHiddenSegment(cleanRel, '/')) {
     return null;
   }
   const candidate = resolve(realRoot, cleanRel);
@@ -85,7 +88,8 @@ export function resolveReleaseAsset(currentSymlinkPath, reqPath) {
     throw err;
   }
 
-  if (!isInsideRoot(realRoot, realFile)) {
+  // A public symlink can still point to a hidden file within the release.
+  if (realFile !== candidate && (!isInsideRoot(realRoot, realFile) || hasHiddenSegment(relative(realRoot, realFile), sep))) {
     return null;
   }
   const st = statSync(realFile);

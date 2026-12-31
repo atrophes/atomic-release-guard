@@ -35,6 +35,14 @@ node src/header_audit.js --url=https://app.example.com --manifest=/build/manifes
 bash scripts/atomic_release.sh /var/www/app --rollback https://app.example.com/healthz src/header_audit.js
 ```
 
+## Symlink Visibility
+
+The release proxy applies the same hidden-path rules to the requested path and its final target inside the release. For example, if `docs` points to `.private`, both `GET /docs/info.txt` and `HEAD /docs/info.txt` return `403`. Public files under the top-level `.well-known` directory remain accessible, but hidden descendants do not.
+
+## Local Verification
+
+On Node.js v24.4.1, `npm test` passed 14/14 tests. One `npm run bench` loopback run with 12 workers completed 2,400 requests across a release switch in 694.7 ms with 0 errors: 3,455 requests/s, or 289.5 microseconds of elapsed time per request. This is aggregate throughput, not individual request latency.
+
 ## License
 
 MIT

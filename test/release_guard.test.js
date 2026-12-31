@@ -217,6 +217,39 @@ test('resolveReleaseAsset blocks lexical and symlink escapes while server handle
   }
 });
 
+test('release proxy checks hidden paths after resolving file and directory symlinks', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'arg-alias-'));
+  const { server, metrics } = createReleaseServer({ currentPath: workspace });
+  try {
+    mkdirSync(join(workspace, '.private'));
+    mkdirSync(join(workspace, '.well-known'));
+    writeFileSync(join(workspace, '.private/info.txt'), 'hidden');
+    writeFileSync(join(workspace, '.well-known/.draft'), 'unpublished');
+    writeFileSync(join(workspace, '.well-known/contact.txt'), 'published');
+    symlinkSync('.private', join(workspace, 'docs'));
+    symlinkSync('.well-known/.draft', join(workspace, 'draft.txt'));
+    symlinkSync('.well-known/contact.txt', join(workspace, 'contact.txt'));
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    for (const path of ['/docs/info.txt', '/draft.txt']) {
+      const res = await fetch(base + path);
+      assert.equal(res.status, 403);
+      assert.equal(await res.text(), 'Forbidden');
+    }
+    const head = await fetch(`${base}/draft.txt`, { method: 'HEAD' });
+    assert.equal(head.status, 403);
+    assert.equal(metrics.forbiddenTotal, 3);
+    const contact = await fetch(`${base}/contact.txt`);
+    assert.equal(contact.status, 200);
+    assert.equal(await contact.text(), 'published');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
 test('atomic_release.sh cuts over concurrently with 0 dropped requests and valid SRI', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'arg-cutover-'));
   try {
