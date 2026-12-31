@@ -46,19 +46,34 @@ export function normalizeHeaders(raw) {
 }
 
 /**
- * Parse a Content-Security-Policy string into a map of directive -> token array.
+ * Parse a Content-Security-Policy string into:
+ *  - directives: Map<string, string[]> using W3C CSP Level 3 first-directive-wins semantics
+ *  - duplicates: string[] of any directive names repeated in the policy
  */
-export function parseCsp(cspValue) {
+export function parseCspWithDuplicates(cspValue) {
   const directives = new Map();
-  if (!cspValue) return directives;
-  for (const part of cspValue.split(';')) {
+  const duplicates = [];
+  if (!cspValue) return { directives, duplicates };
+  for (const part of String(cspValue).split(';')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     const tokens = trimmed.split(/\s+/);
     const name = tokens[0].toLowerCase();
+    if (directives.has(name)) {
+      if (!duplicates.includes(name)) duplicates.push(name);
+      continue;
+    }
     directives.set(name, tokens.slice(1));
   }
-  return directives;
+  return { directives, duplicates };
+}
+
+/**
+ * Parse a Content-Security-Policy string into a map of directive -> token array
+ * following W3C CSP Level 3 first-directive-wins semantics.
+ */
+export function parseCsp(cspValue) {
+  return parseCspWithDuplicates(cspValue).directives;
 }
 
 /**
@@ -223,17 +238,20 @@ export function auditHeaders(rawHeaders, options = {}) {
   if (!cspRaw) {
     failures.push('Missing Content-Security-Policy header');
   } else {
-    const csp = parseCsp(cspRaw);
+    const { directives: csp, duplicates } = parseCspWithDuplicates(cspRaw);
+    if (duplicates.length > 0) {
+      warnings.push(`CSP repeats directives ignored by browsers (first wins): ${duplicates.join(', ')}`);
+    }
     for (const required of ['default-src', 'script-src', 'object-src', 'base-uri', 'frame-ancestors']) {
       if (!csp.has(required)) {
         failures.push(`CSP missing required directive: ${required}`);
       }
     }
-    const objSrc = csp.get('object-src') || [];
+    const objSrc = (csp.get('object-src') || []).map((v) => v.toLowerCase());
     if (!objSrc.includes("'none'")) {
       failures.push("CSP object-src must be 'none'");
     }
-    const frameAnc = csp.get('frame-ancestors') || [];
+    const frameAnc = (csp.get('frame-ancestors') || []).map((v) => v.toLowerCase());
     if (!frameAnc.includes("'none'") && !frameAnc.includes("'self'")) {
       failures.push("CSP frame-ancestors must restrict framing ('none' or 'self')");
     }
@@ -241,19 +259,21 @@ export function auditHeaders(rawHeaders, options = {}) {
       if ((dir === 'script-src-elem' || dir === 'script-src-attr') && !csp.has(dir)) {
         continue;
       }
-      const vals = csp.get(dir) || [];
-      if (vals.includes('*') || vals.includes('http:')) {
+      const vals = (csp.get(dir) || []).map((v) => v.toLowerCase());
+      if (vals.some((v) => v === '*' || v === 'https://*' || v.startsWith('*.') || v === 'http:' || v.startsWith('http://'))) {
         failures.push(`CSP ${dir} permits wildcard or insecure http: source`);
       }
-      if (vals.includes("'unsafe-inline'") || vals.includes("'unsafe-eval'") || vals.includes("'unsafe-hashes'")) {
-        const bad = vals.find((v) => v === "'unsafe-inline'" || v === "'unsafe-eval'" || v === "'unsafe-hashes'");
-        failures.push(`CSP ${dir} allows ${bad}`);
+      const badKeyword = vals.find((v) => v === "'unsafe-inline'" || v === "'unsafe-eval'" || v === "'unsafe-hashes'");
+      if (badKeyword) {
+        failures.push(`CSP ${dir} allows ${badKeyword}`);
       }
-      if (vals.includes('data:') || vals.includes('blob:')) {
-        failures.push(`CSP ${dir} allows dangerous ${vals.includes('data:') ? 'data:' : 'blob:'} source`);
+      const badScheme = vals.find((v) => v === 'data:' || v.startsWith('data:') || v === 'blob:' || v.startsWith('blob:') || v === 'filesystem:' || v.startsWith('filesystem:'));
+      if (badScheme) {
+        const label = badScheme.startsWith('data:') ? 'data:' : badScheme.startsWith('blob:') ? 'blob:' : 'filesystem:';
+        failures.push(`CSP ${dir} allows dangerous ${label} source`);
       }
     }
-    const styleVals = csp.get('style-src') || [];
+    const styleVals = (csp.get('style-src') || []).map((v) => v.toLowerCase());
     if (!allowUnsafeInlineStyles && styleVals.includes("'unsafe-inline'")) {
       warnings.push("CSP style-src includes 'unsafe-inline' (prefer nonces or hashes)");
     }
@@ -297,7 +317,19 @@ export async function verifyAssetManifest(baseUrl, manifestPath = '/build/manife
   if (!manifestRes.ok) {
     return { ok: false, checked: 0, failures: [`Manifest fetch ${cleanManifest} returned HTTP ${manifestRes.status}`] };
   }
-  const manifest = await manifestRes.json();
+  let manifest;
+  try {
+    if (typeof manifestRes.text === 'function') {
+      manifest = JSON.parse(await manifestRes.text());
+    } else {
+      manifest = await manifestRes.json();
+    }
+  } catch (err) {
+    return { ok: false, checked: 0, failures: [`Manifest ${cleanManifest} returned invalid JSON: ${err.message}`] };
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return { ok: false, checked: 0, failures: [`Manifest ${cleanManifest} must be a JSON object`] };
+  }
   const { assets, unsafePaths, brokenImports } = collectManifestAssets(manifest);
   const failures = [
     ...unsafePaths.map((bad) => `Unsafe manifest asset path rejected: ${bad}`),
@@ -311,6 +343,13 @@ export async function verifyAssetManifest(baseUrl, manifestPath = '/build/manife
     checked += 1;
     if (!res.ok) {
       failures.push(`Asset ${item.file} returned HTTP ${res.status}`);
+      continue;
+    }
+    const contentType = res.headers && typeof res.headers.get === 'function'
+      ? (res.headers.get('content-type') || '').toLowerCase()
+      : '';
+    if (/\.(?:js|mjs|css)$/i.test(item.file) && contentType.includes('text/html')) {
+      failures.push(`Asset ${item.file} returned text/html (possible SPA fallback)`);
       continue;
     }
     const buf = Buffer.from(await res.arrayBuffer());
@@ -356,6 +395,9 @@ export function verifyLocalManifest(releaseDir, manifestRelPath = 'build/manifes
     manifest = JSON.parse(readFileSync(realManifest, 'utf8'));
   } catch (err) {
     return { ok: false, checked: 0, failures: [`Unable to load local manifest ${cleanManifest}: ${err.message}`] };
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return { ok: false, checked: 0, failures: [`Local manifest ${cleanManifest} must be a JSON object`] };
   }
 
   const { assets, unsafePaths, brokenImports } = collectManifestAssets(manifest);
@@ -406,10 +448,22 @@ export function computeSriHash(input) {
   return `sha384-${createHash('sha384').update(buf).digest('base64')}`;
 }
 
+function readCliValue(argv, flag) {
+  const prefix = `${flag}=`;
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i].startsWith(prefix)) return argv[i].slice(prefix.length);
+    if (argv[i] === flag && i + 1 < argv.length && !argv[i + 1].startsWith('--')) return argv[i + 1];
+  }
+  return null;
+}
+
 async function runCli(argv) {
-  const localDirArg = argv.find((a) => a.startsWith('--local-dir='))?.slice(12);
-  const urlArg = argv.find((a) => a.startsWith('--url='))?.slice(6) || (argv[0] && !argv[0].startsWith('--') ? argv[0] : null);
-  const manifestArg = argv.find((a) => a.startsWith('--manifest='))?.slice(11);
+  const localDirArg = readCliValue(argv, '--local-dir');
+  const urlArg = readCliValue(argv, '--url') || (argv[0] && !argv[0].startsWith('--') ? argv[0] : null);
+  const manifestArg = readCliValue(argv, '--manifest');
+  const timeoutArg = readCliValue(argv, '--timeout-ms');
+  const parsedTimeout = timeoutArg !== null ? Number(timeoutArg) : 10000;
+  const timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 10000;
   const noHsts = argv.includes('--no-hsts');
   const checkHtmlNoStore = argv.includes('--check-no-store');
 
@@ -428,11 +482,11 @@ async function runCli(argv) {
   }
 
   if (!urlArg || !/^https?:\/\//i.test(urlArg)) {
-    console.error('Usage: release-header-audit --url=http://127.0.0.1:8080 [--manifest=/build/manifest.json] [--no-hsts] [--check-no-store] | --local-dir=/var/www/app/releases/v2 [--manifest=build/manifest.json]');
+    console.error('Usage: release-header-audit --url=http://127.0.0.1:8080 [--manifest=/build/manifest.json] [--no-hsts] [--check-no-store] [--timeout-ms=10000] | --local-dir=/var/www/app/releases/v2 [--manifest=build/manifest.json]');
     process.exit(2);
   }
 
-  const res = await fetch(urlArg);
+  const res = await fetch(urlArg, { signal: AbortSignal.timeout(timeoutMs) });
   const headerResult = auditHeaders(res.headers, {
     requireHsts: !noHsts,
     requireNoStoreHtml: checkHtmlNoStore,
@@ -441,7 +495,7 @@ async function runCli(argv) {
 
   if (manifestArg) {
     const parsed = new URL(urlArg);
-    manifestResult = await verifyAssetManifest(parsed.origin, manifestArg);
+    manifestResult = await verifyAssetManifest(parsed.origin, manifestArg, fetch, { timeoutMs });
   }
 
   const ok = res.ok && headerResult.ok && manifestResult.ok;

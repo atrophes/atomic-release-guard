@@ -80,6 +80,10 @@ export function resolveReleaseAsset(currentSymlinkPath, reqPath) {
   if (!isInsideRoot(realRoot, realFile)) {
     return null;
   }
+  const st = statSync(realFile);
+  if (!st.isFile()) {
+    return { realRoot, releaseId, filePath: realFile, missing: true };
+  }
   return { realRoot, releaseId, filePath: realFile, missing: false };
 }
 
@@ -111,7 +115,12 @@ export function createReleaseServer(options) {
       url = new URL(rawUrl, 'http://127.0.0.1');
     } catch {
       metrics.badRequestTotal += 1;
-      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', ...extraHeaders });
+      res.writeHead(400, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        Connection: 'close',
+        ...extraHeaders,
+      });
       res.end(method === 'HEAD' ? undefined : 'Bad Request');
       return;
     }

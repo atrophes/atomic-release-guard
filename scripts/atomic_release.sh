@@ -49,7 +49,7 @@ acquire_lock() {
       no_pid_iters=0
       local owner_pid
       owner_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
-      if [[ -n "${owner_pid}" ]] && ! kill -0 "${owner_pid}" 2>/dev/null; then
+      if [[ -z "${owner_pid}" || ! "${owner_pid}" =~ ^[0-9]+$ ]] || ! kill -0 "${owner_pid}" 2>/dev/null; then
         rm -rf "${LOCK_DIR}" 2>/dev/null || true
         continue
       fi
@@ -94,6 +94,9 @@ verify_live_gate() {
       local audit_args=(--url="${HEALTH_URL}" --manifest="${MANIFEST_URL_PATH}")
       if [[ "${AUDIT_NO_STORE:-0}" == "1" ]]; then
         audit_args+=(--check-no-store)
+      fi
+      if [[ "${AUDIT_NO_HSTS:-0}" == "1" ]]; then
+        audit_args+=(--no-hsts)
       fi
       if node "${AUDIT_SCRIPT}" "${audit_args[@]}" >/dev/null 2>&1; then
         return 0
@@ -163,6 +166,10 @@ fi
 
 PREV_TARGET=""
 PREV_CANON=""
+OLD_PREV_TARGET=""
+if [[ -L "${PREVIOUS_LINK}" ]]; then
+  OLD_PREV_TARGET="$(readlink "${PREVIOUS_LINK}")"
+fi
 if [[ -L "${CURRENT_LINK}" ]]; then
   PREV_TARGET="$(readlink "${CURRENT_LINK}")"
   PREV_CANON="$(canonical_dir "${CURRENT_LINK}" || true)"
@@ -186,6 +193,11 @@ rollback() {
       echo "RESTORED ${CURRENT_LINK} -> ${restore_target}" >&2
     fi
   fi
+  if [[ -n "${OLD_PREV_TARGET}" ]]; then
+    swap_symlink_atomically "${OLD_PREV_TARGET}" "${PREVIOUS_LINK}"
+  elif [[ -L "${PREVIOUS_LINK}" ]]; then
+    rm -f "${PREVIOUS_LINK}"
+  fi
   exit 1
 }
 
@@ -200,7 +212,7 @@ if [[ -n "${HEALTH_URL}" ]]; then
 fi
 
 # Prune older releases beyond KEEP_RELEASES while never deleting active or previous targets
-if [[ "${KEEP_RELEASES}" -gt 0 ]]; then
+if [[ "${KEEP_RELEASES}" =~ ^[0-9]+$ && "${KEEP_RELEASES}" -gt 0 ]]; then
   mapfile_compat=()
   while IFS= read -r line; do
     mapfile_compat+=("${line}")
@@ -208,6 +220,7 @@ if [[ "${KEEP_RELEASES}" -gt 0 ]]; then
 
   idx=0
   for dir in "${mapfile_compat[@]}"; do
+    [[ -d "${dir}" ]] || continue
     idx=$((idx + 1))
     if [[ "${idx}" -gt "${KEEP_RELEASES}" ]]; then
       dir_canon="$(canonical_dir "${dir}" || true)"

@@ -486,3 +486,92 @@ test('release_proxy hardens percent-encoded traversal, malformed URLs, X-Release
     rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+test('CSP Level 3 first-directive-wins, case-insensitive/http:// bypasses, SPA HTML fallback, and previous symlink preservation', async () => {
+  // 1. Duplicate directive: first occurrence wins per CSP Level 3, plus case-insensitive & http://host checks
+  const dupFirstBad = auditHeaders({
+    ...STRICT_SECURITY_HEADERS,
+    'Content-Security-Policy':
+      "default-src 'self'; script-src 'Unsafe-Inline' http://cdn.example.com https://* *.evil.com; script-src 'self'; object-src 'NONE'; base-uri 'self'; frame-ancestors 'self'",
+  });
+  assert.equal(dupFirstBad.ok, false);
+  assert.ok(dupFirstBad.warnings.some((w) => w.includes('repeats directives')));
+  assert.ok(dupFirstBad.failures.some((f) => f.includes("'unsafe-inline'")));
+  assert.ok(dupFirstBad.failures.some((f) => f.includes('wildcard or insecure http:')));
+
+  const mixedCaseData = auditHeaders({
+    ...STRICT_SECURITY_HEADERS,
+    'Content-Security-Policy':
+      "default-src 'self'; script-src 'self' DATA: FILESYSTEM:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+  });
+  assert.equal(mixedCaseData.ok, false);
+  assert.ok(mixedCaseData.failures.some((f) => f.includes('dangerous data:')));
+
+  // 2. verifyAssetManifest catches non-JSON HTML manifest & silent text/html SPA fallback on JS chunks
+  const htmlManifest = await verifyAssetManifest('https://app.example', '/build/manifest.json', async () => ({
+    ok: true,
+    status: 200,
+    text: async () => '<!doctype html><html><body>SPA Fallback</body></html>',
+  }));
+  assert.equal(htmlManifest.ok, false);
+  assert.ok(htmlManifest.failures.some((f) => f.includes('invalid JSON')));
+
+  const spaChunkFallback = await verifyAssetManifest('https://app.example', '/build/manifest.json', async (url) => {
+    if (url.endsWith('manifest.json')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ 'src/app.js': { file: 'build/missing-chunk.js' } }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+      arrayBuffer: async () => Buffer.from('<!doctype html><html></html>'),
+    };
+  });
+  assert.equal(spaChunkFallback.ok, false);
+  assert.ok(spaChunkFallback.failures.some((f) => f.includes('possible SPA fallback')));
+
+  // 3. Directory request returns 404, corrupt lock pid recovers, and failed deploy restores BOTH current and previous
+  const workspace = mkdtempSync(join(tmpdir(), 'arg-prev-preserve-'));
+  try {
+    writeRelease(workspace, 'rel-001', 'v1');
+    writeRelease(workspace, 'rel-002', 'v2');
+    writeRelease(workspace, 'rel-bad', 'bad', { includeHealthyManifest: false });
+
+    execFileSync('bash', [RELEASE_SCRIPT, workspace, 'rel-001'], { stdio: 'pipe' });
+    execFileSync('bash', [RELEASE_SCRIPT, workspace, 'rel-002'], { stdio: 'pipe' });
+    assert.match(readlinkSync(join(workspace, 'current')), /rel-002$/);
+    assert.match(readlinkSync(join(workspace, 'previous')), /rel-001$/);
+
+    // Leave a corrupt non-numeric .deploy.lock/pid to verify immediate recovery
+    mkdirSync(join(workspace, '.deploy.lock'), { recursive: true });
+    writeFileSync(join(workspace, '.deploy.lock', 'pid'), 'corrupt-pid');
+
+    const { server } = createReleaseServer({ currentPath: join(workspace, 'current') });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const dirRes = await fetch(`${baseUrl}/build/`);
+      assert.equal(dirRes.status, 404);
+
+      await assert.rejects(() =>
+        execFileAsync(
+          'bash',
+          [RELEASE_SCRIPT, workspace, 'rel-bad', `${baseUrl}/index.html`, AUDIT_SCRIPT],
+          { env: { ...process.env, SKIP_PREFLIGHT: '1', VERIFY_RETRIES: '1' } },
+        ),
+      );
+      assert.match(readlinkSync(join(workspace, 'current')), /rel-002$/);
+      assert.match(readlinkSync(join(workspace, 'previous')), /rel-001$/);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
