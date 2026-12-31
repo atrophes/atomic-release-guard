@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import net from 'node:net';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
@@ -370,4 +372,117 @@ test('GitHub Actions workflow YAML parses cleanly and contains zero hardcoded se
   );
   assert.match(out, /atomic-cutover/);
   assert.match(out, /build-and-verify/);
+});
+
+test('auditHeaders catches script-src-elem/attr bypasses, spoofed HSTS prefix, public+no-store, and broken chunk imports', async () => {
+  const bypassed = auditHeaders(
+    {
+      ...STRICT_SECURITY_HEADERS,
+      'Strict-Transport-Security': 'x-max-age=31536000',
+      'Content-Security-Policy':
+        "default-src 'self'; script-src 'self'; script-src-elem 'unsafe-inline'; script-src-attr 'unsafe-hashes'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+      'Cache-Control': 'public, no-store',
+    },
+    { requireNoStoreHtml: true },
+  );
+  assert.equal(bypassed.ok, false);
+  assert.ok(bypassed.failures.some((f) => f.includes('Missing Strict-Transport-Security max-age')));
+  assert.ok(bypassed.failures.some((f) => f.includes("script-src-elem allows 'unsafe-inline'")));
+  assert.ok(bypassed.failures.some((f) => f.includes("script-src-attr allows 'unsafe-hashes'")));
+  assert.ok(bypassed.failures.some((f) => f.includes('without public')));
+
+  const workspace = mkdtempSync(join(tmpdir(), 'arg-sri-chunks-'));
+  try {
+    const relDir = writeRelease(workspace, 'rel-001', 'v1');
+    const jsBuf = Buffer.from('console.log("release:v1");\n');
+    const sha384 = computeSriHash(jsBuf);
+    const sha512 = `sha512-${createHash('sha512').update(jsBuf).digest('base64')}`;
+    const tampered512 = `sha512-${createHash('sha512').update('tampered').digest('base64')}`;
+
+    // Multi-hash SRI passes when strongest digest matches, fails when strongest fails
+    writeFileSync(
+      join(relDir, 'build', 'manifest.json'),
+      JSON.stringify({
+        'src/app.js': {
+          file: 'build/app-v1.js',
+          integrity: `${sha384} ${sha512}`,
+          imports: ['src/app.css'],
+        },
+        'src/app.css': {
+          file: 'build/app-v1.css',
+        },
+      }),
+    );
+    assert.equal(verifyLocalManifest(relDir, 'build/manifest.json').ok, true);
+
+    writeFileSync(
+      join(relDir, 'build', 'manifest.json'),
+      JSON.stringify({
+        'src/app.js': {
+          file: 'build/app-v1.js',
+          integrity: `${sha384} ${tampered512}`,
+          dynamicImports: ['src/missing-lazy-chunk.js'],
+        },
+      }),
+    );
+    const badManifest = verifyLocalManifest(relDir, 'build/manifest.json');
+    assert.equal(badManifest.ok, false);
+    assert.ok(badManifest.failures.some((f) => f.includes('failed SRI check (sha512)')));
+    assert.ok(badManifest.failures.some((f) => f.includes('missing dynamicImports chunk')));
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('release_proxy hardens percent-encoded traversal, malformed URLs, X-Release-Root hiding, and --rollback works', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'arg-proxy-sec-'));
+  try {
+    writeRelease(workspace, 'rel-001', 'v1');
+    writeRelease(workspace, 'rel-002', 'v2');
+    writeFileSync(join(workspace, 'outside-secret.txt'), 'TOP_SECRET');
+    execFileSync('bash', [RELEASE_SCRIPT, workspace, 'rel-001'], { stdio: 'pipe' });
+    execFileSync('bash', [RELEASE_SCRIPT, workspace, 'rel-002'], { stdio: 'pipe' });
+
+    const { server, metrics } = createReleaseServer({ currentPath: join(workspace, 'current') });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const rootRes = await fetch(`${baseUrl}/`);
+      assert.equal(rootRes.status, 200);
+      assert.equal(rootRes.headers.get('x-release-id'), 'rel-002');
+      assert.equal(rootRes.headers.get('x-release-root'), null);
+      assert.match(await rootRes.text(), /<h1>v2<\/h1>/);
+
+      assert.equal(resolveReleaseAsset(join(workspace, 'current'), '/%2e%2e/outside-secret.txt'), null);
+      assert.equal(resolveReleaseAsset(join(workspace, 'current'), '/%00secret'), null);
+
+      const rawBadUrl = await new Promise((resolveRaw, rejectRaw) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+          sock.write('GET //evil.example/leak HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+        });
+        let data = '';
+        sock.setEncoding('utf8');
+        sock.on('data', (chunk) => {
+          data += chunk;
+        });
+        sock.on('end', () => resolveRaw(data));
+        sock.on('error', rejectRaw);
+      });
+      assert.match(rawBadUrl, /^HTTP\/1\.1 400 Bad Request/);
+      assert.equal(metrics.badRequestTotal, 1);
+
+      // Explicit --rollback switches current back to rel-001 and passes live header/manifest gate
+      await execFileAsync('bash', [RELEASE_SCRIPT, workspace, '--rollback', `${baseUrl}/index.html`, AUDIT_SCRIPT]);
+      assert.match(readlinkSync(join(workspace, 'current')), /rel-001$/);
+      const afterRollback = await fetch(`${baseUrl}/`);
+      assert.match(await afterRollback.text(), /<h1>v1<\/h1>/);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
 });

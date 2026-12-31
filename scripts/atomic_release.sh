@@ -2,8 +2,10 @@
 set -euo pipefail
 
 # Atomic symlink deployer with portable deploy locking, pre-flight manifest SRI check,
-# post-cutover health/header gate, and automatic rollback.
-# Usage: atomic_release.sh <deploy_root> <release_name> [health_url] [audit_script]
+# post-cutover health/header gate, automatic rollback, and `--rollback` recovery.
+# Usage:
+#   atomic_release.sh <deploy_root> <release_name> [health_url] [audit_script]
+#   atomic_release.sh <deploy_root> --rollback [health_url] [audit_script]
 
 DEPLOY_ROOT="${1:?deploy_root required}"
 RELEASE_NAME="${2:?release_name required}"
@@ -41,12 +43,21 @@ trap cleanup EXIT
 acquire_lock() {
   mkdir -p "${DEPLOY_ROOT}"
   local attempt=0
+  local no_pid_iters=0
   while ! mkdir "${LOCK_DIR}" 2>/dev/null; do
     if [[ -f "${LOCK_DIR}/pid" ]]; then
+      no_pid_iters=0
       local owner_pid
       owner_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
       if [[ -n "${owner_pid}" ]] && ! kill -0 "${owner_pid}" 2>/dev/null; then
         rm -rf "${LOCK_DIR}" 2>/dev/null || true
+        continue
+      fi
+    else
+      no_pid_iters=$((no_pid_iters + 1))
+      if [[ "${no_pid_iters}" -ge 20 ]]; then
+        rm -rf "${LOCK_DIR}" 2>/dev/null || true
+        no_pid_iters=0
         continue
       fi
     fi
@@ -62,6 +73,75 @@ acquire_lock() {
 }
 
 acquire_lock
+
+swap_symlink_atomically() {
+  local dest_target="$1"
+  local link_path="$2"
+  local tmp_link="${link_path}.tmp.$$"
+  rm -f "${tmp_link}"
+  ln -s "${dest_target}" "${tmp_link}"
+  if mv -Tf "${tmp_link}" "${link_path}" 2>/dev/null; then
+    return 0
+  fi
+  # Portable fallback (macOS/BSD `mv` lacks `-T` and would move inside directory target)
+  python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "${tmp_link}" "${link_path}"
+}
+
+verify_live_gate() {
+  local try=1
+  while [[ "${try}" -le "${VERIFY_RETRIES}" ]]; do
+    if [[ -n "${AUDIT_SCRIPT}" ]]; then
+      local audit_args=(--url="${HEALTH_URL}" --manifest="${MANIFEST_URL_PATH}")
+      if [[ "${AUDIT_NO_STORE:-0}" == "1" ]]; then
+        audit_args+=(--check-no-store)
+      fi
+      if node "${AUDIT_SCRIPT}" "${audit_args[@]}" >/dev/null 2>&1; then
+        return 0
+      fi
+    else
+      if curl -fsS -m 5 "${HEALTH_URL}" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+    if [[ "${try}" -lt "${VERIFY_RETRIES}" ]]; then
+      sleep "${VERIFY_DELAY_SEC}"
+    fi
+    try=$((try + 1))
+  done
+  return 1
+}
+
+if [[ "${RELEASE_NAME}" == "--rollback" ]]; then
+  if [[ ! -L "${PREVIOUS_LINK}" ]]; then
+    echo "ERROR: no previous symlink found at ${PREVIOUS_LINK}" >&2
+    exit 2
+  fi
+  ROLLBACK_TARGET="$(readlink "${PREVIOUS_LINK}")"
+  ROLLBACK_DIR="${ROLLBACK_TARGET}"
+  if [[ "${ROLLBACK_DIR}" != /* ]]; then
+    ROLLBACK_DIR="${DEPLOY_ROOT}/${ROLLBACK_TARGET}"
+  fi
+  if [[ ! -d "${ROLLBACK_DIR}" ]]; then
+    echo "ERROR: previous release directory missing: ${ROLLBACK_TARGET}" >&2
+    exit 2
+  fi
+  CURRENT_TARGET=""
+  if [[ -L "${CURRENT_LINK}" ]]; then
+    CURRENT_TARGET="$(readlink "${CURRENT_LINK}")"
+  fi
+  swap_symlink_atomically "${ROLLBACK_TARGET}" "${CURRENT_LINK}"
+  if [[ -n "${CURRENT_TARGET}" && "${CURRENT_TARGET}" != "${ROLLBACK_TARGET}" ]]; then
+    swap_symlink_atomically "${CURRENT_TARGET}" "${PREVIOUS_LINK}"
+  fi
+  echo "ROLLED_BACK ${CURRENT_LINK} -> ${ROLLBACK_TARGET}"
+  if [[ -n "${HEALTH_URL}" ]]; then
+    if ! verify_live_gate; then
+      echo "ERROR: post-rollback verification failed for ${HEALTH_URL}" >&2
+      exit 1
+    fi
+  fi
+  exit 0
+fi
 
 if [[ ! -d "${TARGET_DIR}" ]]; then
   echo "ERROR: target release directory does not exist: ${TARGET_DIR}" >&2
@@ -80,22 +160,6 @@ if [[ "${SKIP_PREFLIGHT}" != "1" && -n "${AUDIT_SCRIPT}" && -f "${TARGET_DIR}/${
     exit 2
   fi
 fi
-
-# Atomic symlink replacement:
-# Never use `ln -sfn` (it unlinks `current` first, leaving a window with ENOENT).
-# Instead create a sibling temporary symlink on the same filesystem and rename(2) over `current`.
-swap_symlink_atomically() {
-  local dest_target="$1"
-  local link_path="$2"
-  local tmp_link="${link_path}.tmp.$$"
-  rm -f "${tmp_link}"
-  ln -s "${dest_target}" "${tmp_link}"
-  if mv -Tf "${tmp_link}" "${link_path}" 2>/dev/null; then
-    return 0
-  fi
-  # Portable fallback (macOS/BSD `mv` lacks `-T` and would move inside directory target)
-  python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "${tmp_link}" "${link_path}"
-}
 
 PREV_TARGET=""
 PREV_CANON=""
@@ -123,26 +187,6 @@ rollback() {
     fi
   fi
   exit 1
-}
-
-verify_live_gate() {
-  local try=1
-  while [[ "${try}" -le "${VERIFY_RETRIES}" ]]; do
-    if [[ -n "${AUDIT_SCRIPT}" ]]; then
-      if node "${AUDIT_SCRIPT}" --url="${HEALTH_URL}" --manifest="${MANIFEST_URL_PATH}" >/dev/null 2>&1; then
-        return 0
-      fi
-    else
-      if curl -fsS -m 5 "${HEALTH_URL}" >/dev/null 2>&1; then
-        return 0
-      fi
-    fi
-    if [[ "${try}" -lt "${VERIFY_RETRIES}" ]]; then
-      sleep "${VERIFY_DELAY_SEC}"
-    fi
-    try=$((try + 1))
-  done
-  return 1
 }
 
 if [[ -n "${HEALTH_URL}" ]]; then

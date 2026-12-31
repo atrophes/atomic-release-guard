@@ -45,13 +45,23 @@ function isInsideRoot(realRoot, targetPath) {
 
 /**
  * Resolve a request path safely inside the pinned physical release directory (`$realpath_root`),
- * rejecting both lexical path traversal and symlinks pointing outside `realRoot`.
+ * decoding percent-escapes, rejecting null bytes, backslashes, and lexical or symlink escapes.
  */
 export function resolveReleaseAsset(currentSymlinkPath, reqPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(String(reqPath || '/'));
+  } catch {
+    return { invalid: true };
+  }
+  if (decoded.includes('\0') || decoded.includes('\\')) {
+    return null;
+  }
+
   // Pin the physical release directory once per request (mirrors Nginx $realpath_root).
   const realRoot = realpathSync(currentSymlinkPath);
   const releaseId = basename(realRoot);
-  const cleanRel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
+  const cleanRel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
   const candidate = resolve(realRoot, cleanRel);
   if (!isInsideRoot(realRoot, candidate)) {
     return null;
@@ -79,17 +89,32 @@ export function resolveReleaseAsset(currentSymlinkPath, reqPath) {
 export function createReleaseServer(options) {
   const currentPath = resolve(options.currentPath);
   const extraHeaders = options.headers || STRICT_SECURITY_HEADERS;
+  const exposeReleaseRoot = options.exposeReleaseRoot === true;
   const metrics = {
     requestsTotal: 0,
     asset404Total: 0,
     forbiddenTotal: 0,
+    badRequestTotal: 0,
     healthFailuresTotal: 0,
   };
 
   const server = createServer((req, res) => {
     const method = (req.method || 'GET').toUpperCase();
-    const url = new URL(req.url || '/', 'http://127.0.0.1');
     metrics.requestsTotal += 1;
+
+    let url;
+    try {
+      const rawUrl = req.url || '/';
+      if (/^\/\/|^[a-z][a-z0-9+.-]*:/i.test(rawUrl)) {
+        throw new Error('absolute_or_protocol_relative_url');
+      }
+      url = new URL(rawUrl, 'http://127.0.0.1');
+    } catch {
+      metrics.badRequestTotal += 1;
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', ...extraHeaders });
+      res.end(method === 'HEAD' ? undefined : 'Bad Request');
+      return;
+    }
 
     if (method !== 'GET' && method !== 'HEAD') {
       res.writeHead(405, {
@@ -113,6 +138,9 @@ export function createReleaseServer(options) {
         '# HELP release_proxy_forbidden_total Blocked path or symlink escape attempts',
         '# TYPE release_proxy_forbidden_total counter',
         `release_proxy_forbidden_total ${metrics.forbiddenTotal}`,
+        '# HELP release_proxy_bad_request_total Rejected malformed URL requests',
+        '# TYPE release_proxy_bad_request_total counter',
+        `release_proxy_bad_request_total ${metrics.badRequestTotal}`,
         '# HELP release_proxy_health_failures_total Failed /healthz checks',
         '# TYPE release_proxy_health_failures_total counter',
         `release_proxy_health_failures_total ${metrics.healthFailuresTotal}`,
@@ -140,6 +168,13 @@ export function createReleaseServer(options) {
       return;
     }
 
+    if (resolved.invalid) {
+      metrics.badRequestTotal += 1;
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', ...extraHeaders });
+      res.end(method === 'HEAD' ? undefined : 'Bad Request');
+      return;
+    }
+
     if (resolved.missing) {
       if (url.pathname === '/healthz') metrics.healthFailuresTotal += 1;
       else metrics.asset404Total += 1;
@@ -160,14 +195,17 @@ export function createReleaseServer(options) {
       const ext = extname(resolved.filePath);
       const isImmutable = url.pathname.startsWith('/build/') && ext !== '.json';
       const cacheControl = isImmutable ? 'public, max-age=31536000, immutable' : 'no-store';
-      res.writeHead(200, {
+      const headers = {
         'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
         'Content-Length': String(st.size),
         'Cache-Control': cacheControl,
-        'X-Release-Root': resolved.realRoot,
         'X-Release-Id': resolved.releaseId,
         ...extraHeaders,
-      });
+      };
+      if (exposeReleaseRoot) {
+        headers['X-Release-Root'] = resolved.realRoot;
+      }
+      res.writeHead(200, headers);
       res.end(data || undefined);
     } catch {
       if (url.pathname === '/healthz') metrics.healthFailuresTotal += 1;
@@ -176,6 +214,10 @@ export function createReleaseServer(options) {
       res.end(method === 'HEAD' ? undefined : 'Not Found');
     }
   });
+
+  server.requestTimeout = options.requestTimeoutMs ?? 15000;
+  server.headersTimeout = options.headersTimeoutMs ?? 10000;
+  server.keepAliveTimeout = options.keepAliveTimeoutMs ?? 5000;
 
   return { server, metrics };
 }
